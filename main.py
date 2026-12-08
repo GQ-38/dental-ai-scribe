@@ -809,12 +809,13 @@ def run_whisper_transcription(temp_path: Path):
         beam_size=WHISPER_BEAM_SIZE,
         initial_prompt=WHISPER_INITIAL_PROMPT or None
     )
-    text = "".join(segment.text for segment in segments).strip()
-    return text, info
+    timed = [{"text": s.text, "start": s.start, "end": s.end} for s in segments]
+    text = "".join(s["text"] for s in timed).strip()
+    return text, info, timed
 
 
 @app.post("/api/transcribe")
-async def transcribe_audio(audio: UploadFile = File(...)):
+async def transcribe_audio(audio: UploadFile = File(...), speaker: str = Form("mixed")):
     """
     接收浏览器实时录音或用户上传的录音文件并返回转写文本。
     支持常见音频格式，采用分块写入避免大文件一次性占用内存。
@@ -850,10 +851,80 @@ async def transcribe_audio(audio: UploadFile = File(...)):
 
         # 单机部署下串行转写，避免多个大文件同时占满CPU/GPU与内存。
         async with _transcribe_lock:
-            text, info = await asyncio.to_thread(run_whisper_transcription, temp_path)
+            text, info, whisper_segments = await asyncio.to_thread(run_whisper_transcription, temp_path)
 
+        acoustic_segments = []
+        if speaker == "mixed":
+            try:
+                from speaker_audio import transcribe_speakers
+                async with _transcribe_lock:
+                    acoustic_segments = await asyncio.to_thread(transcribe_speakers, temp_path)
+            except Exception as exc:
+                print(f"[speaker] Local diarization unavailable: {exc}")
+        role_segments = []
+        role_warning = ""
+        if speaker == "mixed" and text:
+            try:
+                raw = await call_llm([{
+                    "role": "system",
+                    "content": "将口腔医患转写按语义分为医生doctor、患者patient、无法判断mixed。只输出JSON：{\"segments\":[{\"speaker\":\"doctor\",\"text\":\"原文片段\"}]}。不得改写、增删或补充原文；各text依次拼接必须与原文完全一致。不能仅按交替顺序分配角色。问诊、客观检查、治疗解释通常来自医生，自述症状通常来自患者。"
+                }, {"role": "user", "content": text}], temperature=0, require_json=True)
+                parsed = extract_json_from_text(raw)
+                candidates = parsed.get("segments", []) if isinstance(parsed, dict) else []
+                if candidates and all(isinstance(x, dict) and x.get("speaker") in {"doctor", "patient", "mixed"} and isinstance(x.get("text"), str) for x in candidates) and "".join(x["text"] for x in candidates) == text:
+                    role_segments = candidates
+                else:
+                    role_warning = "自动角色分类未通过原文完整性校验，已保留原始转写。"
+            except Exception:
+                role_warning = "角色分类暂不可用，已保留原始转写。"
+        funasr_text = "".join(item["text"] for item in acoustic_segments)
+        if acoustic_segments:
+            # 以Whisper为正文，按时间重叠对齐声音标签，避免另一引擎覆盖原文。
+            aligned = []
+            for segment in whisper_segments:
+                overlaps = {}
+                for acoustic in acoustic_segments:
+                    overlap = max(0, min(segment["end"], acoustic["end"]) - max(segment["start"], acoustic["start"]))
+                    key = acoustic["speaker_id"]
+                    overlaps[key] = overlaps.get(key, 0) + overlap
+                best = max(overlaps, key=overlaps.get) if overlaps else ""
+                total = sum(overlaps.values())
+                identity = best if total and overlaps[best] / total >= .75 and segment["end"] - segment["start"] >= .7 else ""
+                aligned.append(dict(segment, speaker_id=identity))
+            acoustic_segments = aligned
+            # 根据完整对话语义投票，将同一声纹的角色保持一致。
+            votes = {}
+            offset = 0
+            spans = []
+            for item in role_segments:
+                spans.append((offset, offset + len(item["text"]), item["speaker"]))
+                offset += len(item["text"])
+            offset = 0
+            for item in acoustic_segments:
+                end = offset + len(item["text"])
+                scores = votes.setdefault(item["speaker_id"], {})
+                for start, stop, role in spans:
+                    scores[role] = scores.get(role, 0) + max(0, min(end, stop) - max(offset, start))
+                offset = end
+            mapping = {}
+            for identity, scores in votes.items():
+                ordered = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+                mapping[identity] = ordered[0][0] if ordered and ordered[0][1] > sum(scores.values()) * 0.6 else "mixed"
+            role_segments = [dict(item, speaker=mapping.get(item["speaker_id"], "mixed")) for item in acoustic_segments]
+        import uuid
+        audio_id = uuid.uuid4().hex
+        audio_dir = BASE_DIR / "data" / "audio_uploads"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        import shutil
+        shutil.copyfile(temp_path, audio_dir / (audio_id + suffix))
         return {
             "text": text,
+            "audio_url": f"/api/audio/{audio_id}{suffix}",
+            "whisper_text": text,
+            "funasr_text": funasr_text,
+            "segments": role_segments,
+            "role_method": "acoustic_and_semantic" if acoustic_segments else ("semantic" if role_segments else "manual_or_mixed"),
+            "role_warning": role_warning,
             "language": info.language,
             "duration": round(info.duration, 2),
             "filename": audio.filename or f"recording{suffix}",
@@ -869,6 +940,16 @@ async def transcribe_audio(audio: UploadFile = File(...)):
             temp_path.unlink(missing_ok=True)
 
 # ==================== 录音文字与文档导入 ====================
+@app.get("/api/audio/{filename}")
+async def get_uploaded_audio(filename: str):
+    if not re.fullmatch(r"[0-9a-f]{32}\.[a-z0-9]+", filename):
+        raise HTTPException(status_code=404, detail="录音不存在")
+    from fastapi.responses import FileResponse
+    path = BASE_DIR / "data" / "audio_uploads" / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="录音不存在")
+    return FileResponse(path)
+
 def decode_text_bytes(content: bytes) -> str:
     """兼容常见中文文本编码。"""
     encodings = ("utf-8-sig", "utf-8", "gb18030", "big5", "utf-16")
@@ -2268,6 +2349,13 @@ async def generate_record(req: RecordGenerateRequest):
     ])
 
     # 3. 信息抽取。长录音文字会自动分段，避免本地模型上下文溢出。
+    relevance_raw = await call_llm([
+        {"role": "system", "content": '判断原文是否包含医疗就诊、症状、病史、检查或治疗内容。普通出行、订车、闲聊不属于医疗。只输出JSON：{"medical":true或false}。'},
+        {"role": "user", "content": conv_text}
+    ], temperature=0, require_json=True)
+    relevance = extract_json_from_text(relevance_raw)
+    if not isinstance(relevance, dict) or relevance.get("medical") is not True:
+        raise HTTPException(status_code=422, detail="未识别到明确医疗就诊内容，已停止病历生成；原始转写保留，请检查录音。")
     print(f"[*] Step 1: 信息抽取中...")
     extracted, extraction_chunks = await extract_conversation_data(conv_text)
     print(

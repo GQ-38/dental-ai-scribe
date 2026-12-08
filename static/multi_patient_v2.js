@@ -311,7 +311,8 @@
 
         const recordButton = document.getElementById("record-btn");
         if (recordButton) {
-            recordButton.disabled = !hasPatient || recordingOther;
+            recordButton.disabled = recordingOther;
+            recordButton.title = hasPatient ? "使用电脑麦克风录音" : "先选择患者，再开始录音";
             recordButton.classList.toggle("opacity-60", recordButton.disabled);
             recordButton.classList.toggle(
                 "cursor-not-allowed",
@@ -494,6 +495,12 @@
             source: metadata.source || "live",
             filename: metadata.filename || "",
             duration: metadata.duration || "",
+            speaker_id: metadata.speaker_id ?? "",
+            role_method: metadata.role_method || "",
+            audio_url: metadata.audio_url || "",
+            audio_start: metadata.audio_start || 0,
+            audio_end: metadata.audio_end || 0,
+            comparison: metadata.comparison || null,
             format: metadata.format || "",
             chars: metadata.chars || text.length,
             originalChars: metadata.originalChars || text.length,
@@ -735,6 +742,7 @@
                 task,
                 "正在等待或执行本地语音转写"
             );
+            formData.append("speaker", speaker || "mixed");
             const response = await fetch(`${API_BASE}/api/transcribe`, {
                 method: "POST",
                 body: formData
@@ -752,16 +760,38 @@
                 throw new Error("未识别到清晰语音，请检查录音内容或音量");
             }
 
-            addConversationV2(
+            const roleSegments = Array.isArray(data.segments) && data.segments.length
+                ? data.segments : [{speaker, text: data.text}];
+            if (workspace.pendingAudioReplace) {
+                workspace.conversation = workspace.conversation.filter(item =>
+                    !["file", "live"].includes(item.source));
+                workspace.pendingAudioReplace = false;
+            }
+            const mergedSegments = [];
+            for (const segment of roleSegments) {
+                const last = mergedSegments[mergedSegments.length - 1];
+                if (last && segment.speaker_id !== "" && segment.speaker_id != null && last.speaker_id === segment.speaker_id && last.speaker === segment.speaker) {
+                    last.text += segment.text;
+                    last.end = segment.end;
+                } else mergedSegments.push({...segment});
+            }
+            for (const [index, segment] of mergedSegments.entries()) addConversationV2(
                 workspace,
-                speaker,
-                data.text,
+                segment.speaker,
+                segment.text,
                 {
                     source,
                     filename: data.filename || filename,
                     duration: String(data.duration || "")
+                    ,speaker_id: segment.speaker_id || "",
+                    role_method: data.role_method || "",
+                    audio_url: data.audio_url || "",
+                    audio_start: segment.start || 0,
+                    audio_end: segment.end || 0,
+                    comparison: index === 0 ? {whisper: data.whisper_text, funasr: data.funasr_text} : null
                 }
             );
+            if (data.role_warning) console.warn(data.role_warning);
 
             const durationText = data.duration
                 ? `，时长 ${data.duration} 秒`
@@ -1032,7 +1062,7 @@
     toggleRecording = async function() {
         const workspace = activeWorkspaceV2;
         if (!workspace) {
-            alert("请先选择患者");
+            showPatientModal();
             return;
         }
 
@@ -1184,12 +1214,31 @@
             alert("请先停止实时录音");
             return;
         }
+        if (workspace.transcribeCount > 0) {
+            alert("当前录音仍在转写，请完成后再上传或替换。");
+            return;
+        }
+
+        const uploadMode = await new Promise(resolve => {
+            const dialog = document.createElement("dialog");
+            dialog.className = "rounded-xl p-6 shadow-xl max-w-md";
+            dialog.innerHTML = `<h3 class="font-bold text-lg mb-3">如何导入这段录音？</h3>
+                <p class="text-sm text-gray-600 mb-4">追加会保留现有录音对话；替换会在新录音转写成功后移除之前的录音对话，保留文字资料与图片。</p>
+                <div class="flex gap-3"><button data-mode="append" class="border rounded px-3 py-2">追加录音</button><button data-mode="replace" class="bg-blue-600 text-white rounded px-3 py-2">替换录音</button><button data-mode="cancel" class="border rounded px-3 py-2">取消</button></div>`;
+            const finish = mode => { dialog.close(); dialog.remove(); resolve(mode); };
+            dialog.querySelectorAll("button").forEach(button => button.onclick = () => finish(button.dataset.mode));
+            dialog.addEventListener("cancel", event => { event.preventDefault(); finish("cancel"); });
+            document.body.appendChild(dialog);
+            dialog.showModal();
+        });
+        if (uploadMode === "cancel") return;
 
         const visitId = await ensureVisitV2(workspace);
         if (!visitId) return;
 
         try {
             validateAudioFile(file);
+            workspace.pendingAudioReplace = uploadMode === "replace";
             const speaker =
                 document.getElementById("upload-speaker").value;
             workspace.uploadSpeaker = speaker;
@@ -1211,13 +1260,14 @@
                 workspace,
                 `上传录音：${file.name}（${formatFileSize(file.size)}）`
             );
-            uploadAudioV2(
+            await uploadAudioV2(
                 workspace,
                 file,
                 file.name,
                 speaker,
                 "file"
             );
+            workspace.pendingAudioReplace = false;
         } catch (error) {
             workspace.status.upload =
                 "录音文件处理失败：" + error.message;
@@ -1548,12 +1598,18 @@
                 return `
                     <div class="mb-3 p-3 rounded-lg ${cardClass}">
                         <div class="flex justify-between items-center mb-1">
-                            <span class="text-xs ${labelClass}">${escapeHtml(speakerLabel(item.speaker))}</span>
+                            <span class="text-xs ${labelClass}">${escapeHtml(
+                                item.speaker_id !== "" && item.speaker_id != null
+                                    ? `${isDoctor ? "医生" : isPatient ? "患者" : "说话人"}${String.fromCharCode(65 + Number(item.speaker_id))}（本段录音）`
+                                    : speakerLabel(item.speaker)
+                            )}</span>
                             <button onclick="removeConversation('${item.id}')"
                                 class="text-xs text-gray-400 hover:text-red-500">删除</button>
                         </div>
                         <p class="text-sm text-gray-800 whitespace-pre-wrap">${escapeHtml(item.text)}</p>
                         ${fileMeta}
+                        ${item.audio_url ? `<p class="text-xs text-gray-500">${Number(item.audio_start).toFixed(1)}–${Number(item.audio_end).toFixed(1)} 秒</p><audio controls preload="none" class="w-full mt-2" src="${escapeHtml(item.audio_url)}#t=${Number(item.audio_start)},${Number(item.audio_end)}"></audio>` : ""}
+                        ${item.comparison ? `<details class="text-xs mt-2"><summary>查看双引擎转写对照</summary><p class="mt-2 whitespace-pre-wrap">Whisper：${escapeHtml(item.comparison.whisper || "")}</p><p class="mt-2 whitespace-pre-wrap">FunASR：${escapeHtml(item.comparison.funasr || "未返回结果")}</p></details>` : ""}
                     </div>
                 `;
             })

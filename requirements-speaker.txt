@@ -1,0 +1,6 @@
+# Optional local Chinese speaker diarization
+funasr==1.4.29
+modelscope==1.40.3
+torch==2.15.0
+torchaudio==2.11.1
+numpy==1.26.4

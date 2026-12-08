@@ -8,6 +8,7 @@ launcher-config.local.ps1
 data/*.db
 data/llm_config.json
 data/case_images/
+data/audio_uploads/
 exports/*
 logs/*
 runtime/*
